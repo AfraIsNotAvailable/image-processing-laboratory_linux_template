@@ -14,14 +14,26 @@ struct SliderEntry {
     std::string name;
     std::function<void()> exec;
     std::vector<TrackbarSpec> trackbars;
+    std::string description;
 };
 
 class Slider {
+  struct RadioBinding {
+    Slider* self;
+    std::size_t index;
+  };
+
   std::vector<SliderEntry> entries_;
   ControlsManager& controls_;
+  std::vector<RadioBinding> radioBindings_;
 
   std::size_t currentIndex_ = 0;
   bool initialised_ = false;
+  bool rebuildingRadios_ = false;
+
+  void activateCurrent();
+  void recreateEffectSelectors();
+  static void onEffectSelected(int state, void* userdata);
 
 public:
   Slider(std::vector<SliderEntry> entries, ControlsManager& controls);
@@ -29,6 +41,7 @@ public:
 
   void next();
   void previous();
+  void selectByIndex(std::size_t idx);
   void exec();
 
   // Re-activate controls for the current entry (useful after

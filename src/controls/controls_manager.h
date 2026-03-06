@@ -10,6 +10,9 @@ struct TrackbarSpec {
     std::string name;
     int defaultValue;
     int maxValue;
+    int neutralValue = 0;
+    bool enabled = true;
+    int minValue = 0;
 };
 
 // Manages the persistent "Controls" window and its trackbars.
@@ -20,7 +23,7 @@ class ControlsManager {
 public:
     using UpdateCallback = std::function<void()>;
 
-    explicit ControlsManager(UpdateCallback onUpdate);
+    explicit ControlsManager(std::string windowName, UpdateCallback onUpdate);
     ~ControlsManager() = default;
 
     // (Re)create the Controls window with the given trackbar specs.
@@ -30,17 +33,28 @@ public:
     // Read the current value of a trackbar by name.
     int get(const std::string& name) const;
 
+    // Read effective value: neutralValue if disabled, otherwise current trackbar value.
+    int getEffective(const std::string& name) const;
+
     // Destroy the Controls window (call on exit).
     void destroyControls();
 
 private:
-    static void onTrackbarChanged(int pos, void* userdata);
+    struct ToggleBinding {
+        ControlsManager* self;
+        std::size_t index;
+    };
 
+    static void onTrackbarChanged(int pos, void* userdata);
+    static void onToggleChanged(int state, void* userdata);
+    const TrackbarSpec* findSpec(const std::string& name) const;
+
+    std::string windowName_;
     UpdateCallback updateCallback_;
     std::vector<TrackbarSpec> activeSpecs_;
+    std::vector<ToggleBinding> toggleBindings_;
     bool windowExists_ = false;
-
-    static constexpr const char* WINDOW_NAME = "Controls";
+    bool rebuildingControls_ = false;
 };
 
 #endif

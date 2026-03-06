@@ -46,6 +46,8 @@ The following packages are mandatory:
 gcc make cmake python conan opencv
 ```
 
+For the current UI (radio buttons + per-parameter checkboxes), OpenCV must be built with Qt HighGUI support (`WITH_QT=ON`).
+
 <div class="page" />
 
 ## Setup the requirements on your system
@@ -53,7 +55,7 @@ gcc make cmake python conan opencv
 ### Arch Linux
 
 ```bash
-sudo pacman -S base-devel cmake opencv
+sudo pacman -S base-devel cmake opencv qt6-base
 ```
 
 There is a [Conan AUR package](https://aur.archlinux.org/packages/conan)
@@ -71,6 +73,8 @@ Search for base devel packages, usually every distro has one.
 ```bash
 apt-get install build-essential
 ```
+
+For Qt-capable OpenCV on Debian/Ubuntu-like systems, ensure Qt development packages are installed before building OpenCV from source (for example: `qtbase5-dev qtchooser qt5-qmake qtbase5-dev-tools libqt5opengl5-dev`).
 
 Check the conan [installation options](https://conan.io/downloads.html). You can go for the python package installation via pip.
 
@@ -115,6 +119,8 @@ Generally, the order is
 **Several ways to do that will be provided**, both *using* the helper script, and *without using* it.
 
 At the time of writing this, the conan version used is `Conan version 1.44.0` with experimental features enabled. Future versions of conan (>2.0+) should not be affected.
+
+This workspace already uses Conan 2-compatible scripts (`scripts/conan_install.sh`).
 
 The following aliases are used in this document:
 
@@ -168,6 +174,20 @@ run clean dependencies build execute
 ```bash
 run build execute
 ```
+
+### Verify Qt backend
+
+The app now requires OpenCV Qt HighGUI support and exits early if the Qt backend is missing.
+
+At runtime, check `cv::getBuildInformation()` and confirm the GUI section reports Qt.
+
+### Runtime controls
+
+- A single window (`Image Processing`) displays **Input | Output** side-by-side.
+- Left/Right arrows still cycle effects.
+- Qt radio buttons select the active effect directly.
+- Each parameter has a trackbar and an `ON/OFF` checkbox.
+- When a parameter is OFF, its effect uses that parameter's declared neutral value.
 
 <div class="page" />
 
