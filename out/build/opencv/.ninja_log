@@ -1,0 +1,9 @@
+# ninja log v7
+3	1957	1772785386428265306	CMakeFiles/opengl_template.dir/src/slider/slider.cpp.o	e1d992e939b2aa69
+3	2027	1772785386428265306	CMakeFiles/opengl_template.dir/src/common/logger/logger.cpp.o	d9183ac5a17f604e
+3	2999	1772785386428265306	CMakeFiles/opengl_template.dir/src/color_spaces/spaces.cpp.o	127ee5ee41450725
+3	2862	1772785386428265306	CMakeFiles/opengl_template.dir/src/common/misc.cpp.o	530f4d4236707dfd
+3	4092	1772785386428265306	CMakeFiles/opengl_template.dir/src/common/file/file_utils.cpp.o	37f5a2650e5c7a6c
+2	4017	1772785386428265306	CMakeFiles/opengl_template.dir/main.cpp.o	696072809610ffc9
+4092	4853	1772785390518265515	opengl_template	4593ea659caa627c
+1	6	1772785369191597921	clean	7adf74806070bde8

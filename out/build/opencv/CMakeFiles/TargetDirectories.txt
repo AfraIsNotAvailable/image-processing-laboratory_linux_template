@@ -1,0 +1,3 @@
+/home/afra/utcn/anul3/pi/image-processing-laboratory_linux_template/out/build/opencv/CMakeFiles/opengl_template.dir
+/home/afra/utcn/anul3/pi/image-processing-laboratory_linux_template/out/build/opencv/CMakeFiles/edit_cache.dir
+/home/afra/utcn/anul3/pi/image-processing-laboratory_linux_template/out/build/opencv/CMakeFiles/rebuild_cache.dir

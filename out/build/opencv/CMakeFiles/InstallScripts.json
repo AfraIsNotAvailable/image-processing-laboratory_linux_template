@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/afra/utcn/anul3/pi/image-processing-laboratory_linux_template/out/build/opencv/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
