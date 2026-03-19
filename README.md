@@ -183,11 +183,39 @@ At runtime, check `cv::getBuildInformation()` and confirm the GUI section report
 
 ### Runtime controls
 
-- A single window (`Image Processing`) displays **Input | Output** side-by-side.
-- Left/Right arrows still cycle effects.
-- Qt radio buttons select the active effect directly.
+- Main window (`Image Processing`) displays source/result side-by-side.
+- The same main window (`Image Processing`) hosts effect buttons, trackbars, and ON/OFF toggles.
+- Left/Right arrows cycle effects.
+- Number keys `1..9` select effects by index.
+- Qt push buttons are generated dynamically (one per effect) and switch the active effect directly.
 - Each parameter has a trackbar and an `ON/OFF` checkbox.
 - When a parameter is OFF, its effect uses that parameter's declared neutral value.
+- Trackbars enforce each parameter bounds (`minValue..maxValue`); invalid specs are auto-corrected silently.
+
+### Add multiple trackbars to one effect
+
+Define all parameters in the `trackbars` list of one `SliderEntry`.
+
+```cpp
+{ "Additive Factor",
+  [&]() { additive_factor(img, outImg, controls); },
+  {
+      {"factor", 128, 255, 128, true, 0},
+      {"offset", 50, 100, 50, true, 0}
+  },
+  "Brightness shift"
+}
+```
+
+In the effect logic, read each parameter by the same key using `ControlsManager`:
+
+```cpp
+int factor = controls.getEffective("factor") - 128;
+int offset = controls.getEffective("offset");
+```
+
+- Use `get("key")` for raw current trackbar value.
+- Use `getEffective("key")` when you want `ON/OFF` to matter (returns `neutralValue` when OFF).
 
 <div class="page" />
 

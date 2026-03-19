@@ -1,6 +1,7 @@
 #include "spaces.h"
 #include "logger.h"
 #include <algorithm>
+#include <cmath>
 
 // Currently this function is not exposed.
 HSV rgb_to_hsv(float r, float g, float b)
@@ -43,6 +44,36 @@ HSV rgb_to_hsv(float r, float g, float b)
   return HSV(h, s, v);
 }
 
+// inverse conversion: H in degrees [0,360), s/v 0-100
+RGB hsv_to_rgb(float h, float s, float v)
+{
+    float hh = h;
+    if (hh >= 360.0f) hh = std::fmod(hh, 360.0f);
+    float ss = s / 100.0f;
+    float vv = v / 100.0f;
+    float c = vv * ss;
+    float x = c * (1.0f - std::fabs(std::fmod(hh / 60.0f, 2.0f) - 1.0f));
+    float m = vv - c;
+    float r_, g_, b_;
+    if (hh < 60) {
+        r_ = c; g_ = x; b_ = 0;
+    } else if (hh < 120) {
+        r_ = x; g_ = c; b_ = 0;
+    } else if (hh < 180) {
+        r_ = 0; g_ = c; b_ = x;
+    } else if (hh < 240) {
+        r_ = 0; g_ = x; b_ = c;
+    } else if (hh < 300) {
+        r_ = x; g_ = 0; b_ = c;
+    } else {
+        r_ = c; g_ = 0; b_ = x;
+    }
+    return RGB((r_ + m) * 255.0f,
+               (g_ + m) * 255.0f,
+               (b_ + m) * 255.0f);
+}
+
+
 RGB::RGB(float r, float g, float b)
   :r(r), g(g), b(b)
 {}
@@ -77,6 +108,11 @@ HSV::HSV(uchar r, uchar g, uchar b)
   this->h = tmp.h;
   this->s = tmp.s;
   this->v = tmp.v;
+}
+
+RGB HSV::toRGB() const
+{
+    return hsv_to_rgb(h, s, v);
 }
 
 HSV::HSV(RGB rgb)

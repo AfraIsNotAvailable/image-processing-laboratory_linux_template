@@ -11,11 +11,17 @@ Slider::Slider(std::vector<SliderEntry> entries, ControlsManager& controls)
 
 void Slider::next()
 {
+    if (entries_.empty()) {
+        return;
+    }
     selectByIndex((currentIndex_ + 1) % entries_.size());
 }
 
 void Slider::previous()
 {
+    if (entries_.empty()) {
+        return;
+    }
     const auto previousIndex = (currentIndex_ == 0) ? entries_.size() - 1 : currentIndex_ - 1;
     selectByIndex(previousIndex);
 }
@@ -30,14 +36,37 @@ void Slider::selectByIndex(std::size_t idx)
     DEBUG("Select -> {}", entries_[currentIndex_].name);
 }
 
-void Slider::exec()
+bool Slider::applyPendingSelection()
 {
+    if (!pendingIndex_.has_value()) {
+        return false;
+    }
+
+    const std::size_t idx = *pendingIndex_;
+    pendingIndex_.reset();
+
+    if (entries_.empty() || idx >= entries_.size() || idx == currentIndex_) {
+        return false;
+    }
+
+    selectByIndex(idx);
+    return true;
+}
+
+OutputImages Slider::exec(const cv::Mat& src)
+{
+    OutputImages outputs;
+    if (entries_.empty()) {
+        return outputs;
+    }
+
     // Activate controls on first call
     if (!initialised_) {
         activateCurrent();
         initialised_ = true;
     }
-    entries_[currentIndex_].exec();
+    entries_[currentIndex_].process(src, outputs, controls_);
+    return outputs;
 }
 
 void Slider::reactivateControls()
@@ -47,47 +76,48 @@ void Slider::reactivateControls()
 
 const std::string& Slider::currentName() const
 {
+    static const std::string emptyName;
+    if (entries_.empty()) {
+        return emptyName;
+    }
     return entries_[currentIndex_].name;
 }
 
 void Slider::activateCurrent()
 {
-    controls_.activate(entries_[currentIndex_].trackbars);
-    recreateEffectSelectors();
-}
-
-void Slider::recreateEffectSelectors()
-{
-    radioBindings_.clear();
-    radioBindings_.reserve(entries_.size());
-
-    rebuildingRadios_ = true;
-    for (std::size_t index = 0; index < entries_.size(); ++index) {
-        radioBindings_.push_back(RadioBinding{this, index});
-        cv::createButton(entries_[index].name,
-                         &Slider::onEffectSelected,
-                         &radioBindings_.back(),
-                         cv::QT_RADIOBOX,
-                         index == currentIndex_);
-    }
-    rebuildingRadios_ = false;
-}
-
-void Slider::onEffectSelected(int state, void* userdata)
-{
-    if (state == 0) {
+    if (entries_.empty()) {
         return;
     }
 
-    auto* binding = static_cast<RadioBinding*>(userdata);
+    controls_.activate(entries_[currentIndex_].trackbars,
+                        entries_[currentIndex_].radioGroups);
+    effectButtonBindings_.clear();
+    ensureEffectButtons();
+}
+
+void Slider::ensureEffectButtons()
+{
+    if (entries_.empty()) {
+        return;
+    }
+
+    effectButtonBindings_.reserve(entries_.size());
+    for (std::size_t index = 0; index < entries_.size(); ++index) {
+        effectButtonBindings_.push_back(EffectButtonBinding{this, index});
+        cv::createButton(entries_[index].name,
+                         &Slider::onEffectButtonPressed,
+                         &effectButtonBindings_.back(),
+                         cv::QT_PUSH_BUTTON,
+                         0);
+    }
+}
+
+void Slider::onEffectButtonPressed(int /*state*/, void* userdata)
+{
+    auto* binding = static_cast<EffectButtonBinding*>(userdata);
     if (!binding || !binding->self) {
         return;
     }
 
-    auto* self = binding->self;
-    if (self->rebuildingRadios_) {
-        return;
-    }
-
-    self->selectByIndex(binding->index);
+    binding->self->pendingIndex_ = binding->index;
 }
