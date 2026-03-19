@@ -8,9 +8,85 @@
 #include <iostream>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <map>
+#include <set>
 
 static constexpr const char* MAIN_WINDOW_NAME = "Image Processing";
 
+/**
+ * @brief Runtime geometry required to map clicks from the rendered grid back to source-image coordinates.
+ */
+struct RenderContext {
+    /** @brief X origin of the source panel in the composed canvas. */
+    int sourcePanelX = 0;
+    /** @brief Y origin of the source panel in the composed canvas. */
+    int sourcePanelY = 0;
+    /** @brief Width of the source panel area in the canvas. */
+    int sourcePanelW = 0;
+    /** @brief Height of the source panel area in the canvas. */
+    int sourcePanelH = 0;
+    /** @brief Width of each grid cell used for rendering. */
+    int cellW = 0;
+    /** @brief Height of each image region inside a grid cell. */
+    int cellH = 0;
+    /** @brief Full cell height including image + label bar. */
+    int totalCellH = 0;
+    /** @brief Label bar height at the top of each cell. */
+    int labelHeight = 30;
+    /** @brief Source image width used for coordinate mapping. */
+    int srcW = 0;
+    /** @brief Source image height used for coordinate mapping. */
+    int srcH = 0;
+};
+
+/**
+ * @brief Geometric descriptors for one labeled object.
+ */
+struct ObjectStats {
+    /** @brief Label value of the analyzed object. */
+    int label = 0;
+    /** @brief Object area in pixels. */
+    double area = 0.0;
+    /** @brief Center of mass in source-image coordinates. */
+    cv::Point2d centroid{0.0, 0.0};
+    /** @brief Principal orientation angle in degrees (normalized to [-90, 90)). */
+    double orientationDeg = 0.0;
+    /** @brief Perimeter estimated from external contour length. */
+    double perimeter = 0.0;
+    /** @brief Thinness ratio computed as 4*pi*area/perimeter^2. */
+    double thinnessRatio = 0.0;
+    /** @brief Aspect ratio estimated as major/minor axis lengths ratio. */
+    double aspectRatio = 0.0;
+    /** @brief Major axis length estimated from second-order moments. */
+    double majorAxisLength = 0.0;
+    /** @brief Minor axis length estimated from second-order moments. */
+    double minorAxisLength = 0.0;
+};
+
+/**
+ * @brief Click-based selection state shared between callback and effects.
+ */
+struct SelectionState {
+    /** @brief Last clicked point mapped to source-image coordinates. */
+    cv::Point imagePoint{-1, -1};
+    /** @brief Last selected positive label, or -1 when nothing is selected. */
+    int label = -1;
+    /** @brief True if the user performed at least one valid click. */
+    bool hasClick = false;
+    /** @brief Marks whether selection-derived logs/overlays need refreshing. */
+    bool dirty = true;
+};
+
+/** @brief Global render context updated by renderGrid() every frame. */
+static RenderContext g_renderContext;
+/** @brief Global object-selection state updated by mouse callback and effects. */
+static SelectionState g_selectionState;
+
+/**
+ * @brief Updates the window title with the currently active effect name.
+ * @param effectName Name of the selected processing effect.
+ */
 static void updateMainWindowTitle(const std::string& effectName) {
     std::string title = std::string(MAIN_WINDOW_NAME);
     if (!effectName.empty()) {
@@ -19,19 +95,431 @@ static void updateMainWindowTitle(const std::string& effectName) {
     cv::setWindowTitle(MAIN_WINDOW_NAME, title);
 }
 
-// ============================================================================
-// Global flag — set by ControlsManager callback whenever a trackbar moves
-// ============================================================================
+/** @brief Global UI invalidation flag toggled by controls and user input. */
 static bool g_needsUpdate = true;
 
-// ============================================================================
-// Processing functions
-//
-// Each effect receives:
-//   - const cv::Mat& src      : the source image
-//   - OutputImages& outputs   : push_back named output images here
-//   - ControlsManager& controls (optional — use 2-arg form if not needed)
-// ============================================================================
+/**
+ * @brief Returns a 3-channel BGR version of the input image.
+ * @param image Input image (grayscale or BGR).
+ * @return BGR clone or converted image.
+ */
+static cv::Mat ensureBgr(const cv::Mat& image);
+
+/**
+ * @brief Normalizes an angle to the interval [-90, 90).
+ * @param deg Input angle in degrees.
+ * @return Normalized angle in degrees.
+ */
+static double normalizeAngleDeg90(double deg) {
+    while (deg < -90.0) deg += 180.0;
+    while (deg >= 90.0) deg -= 180.0;
+    return deg;
+}
+
+/**
+ * @brief Converts any input image to single-channel 8-bit grayscale.
+ * @param src Input image.
+ * @return Grayscale image of type CV_8UC1.
+ */
+static cv::Mat toGray8U(const cv::Mat& src) {
+    cv::Mat gray;
+    if (src.channels() == 1) {
+        if (src.type() == CV_8UC1) {
+            gray = src;
+        } else {
+            double minv = 0.0;
+            double maxv = 0.0;
+            cv::minMaxLoc(src, &minv, &maxv);
+            const double span = std::max(1e-9, maxv - minv);
+            src.convertTo(gray, CV_8UC1, 255.0 / span, -255.0 * minv / span);
+        }
+    } else {
+        cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    }
+    return gray;
+}
+
+/**
+ * @brief Creates labels from a grayscale image using thresholding + connected components.
+ * @param srcGray8u Input grayscale image (CV_8UC1).
+ * @return Label image (CV_32SC1), with 0 as background.
+ */
+static cv::Mat buildLabelsByConnectedComponents(const cv::Mat& srcGray8u) {
+    cv::Mat binary;
+    double minv = 0.0;
+    double maxv = 0.0;
+    cv::minMaxLoc(srcGray8u, &minv, &maxv);
+
+    if (maxv <= 1.0) {
+        cv::threshold(srcGray8u, binary, 0, 255, cv::THRESH_BINARY);
+    } else {
+        cv::threshold(srcGray8u, binary, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    }
+
+    cv::Mat labels;
+    cv::connectedComponents(binary, labels, 8, CV_32S);
+    return labels;
+}
+
+/**
+ * @brief Interprets grayscale pixel values directly as labels.
+ * @param gray8u Input grayscale label map.
+ * @return Label image in CV_32SC1.
+ */
+static cv::Mat buildLabelsFromGrayValues(const cv::Mat& gray8u) {
+    cv::Mat labels(gray8u.rows, gray8u.cols, CV_32SC1, cv::Scalar(0));
+    for (int y = 0; y < gray8u.rows; ++y) {
+        const uchar* srcRow = gray8u.ptr<uchar>(y);
+        int* dstRow = labels.ptr<int>(y);
+        for (int x = 0; x < gray8u.cols; ++x) {
+            dstRow[x] = static_cast<int>(srcRow[x]);
+        }
+    }
+    return labels;
+}
+
+/**
+ * @brief Converts a pseudo-colored label map to compact integer labels.
+ * @param bgr Input BGR image; black is treated as background.
+ * @return Label image in CV_32SC1.
+ */
+static cv::Mat buildLabelsFromColorValues(const cv::Mat& bgr) {
+    cv::Mat labels(bgr.rows, bgr.cols, CV_32SC1, cv::Scalar(0));
+    std::map<int, int> colorToLabel;
+    int nextLabel = 1;
+
+    for (int y = 0; y < bgr.rows; ++y) {
+        const cv::Vec3b* srcRow = bgr.ptr<cv::Vec3b>(y);
+        int* dstRow = labels.ptr<int>(y);
+        for (int x = 0; x < bgr.cols; ++x) {
+            const cv::Vec3b color = srcRow[x];
+            if (color == cv::Vec3b(0, 0, 0)) {
+                dstRow[x] = 0;
+                continue;
+            }
+
+            const int key = (static_cast<int>(color[0]) << 16)
+                | (static_cast<int>(color[1]) << 8)
+                | static_cast<int>(color[2]);
+            auto it = colorToLabel.find(key);
+            if (it == colorToLabel.end()) {
+                colorToLabel[key] = nextLabel;
+                dstRow[x] = nextLabel;
+                ++nextLabel;
+            } else {
+                dstRow[x] = it->second;
+            }
+        }
+    }
+
+    return labels;
+}
+
+/**
+ * @brief Builds a robust label image from various source formats.
+ * @param src Input source image.
+ * @return Label image (CV_32SC1).
+ */
+static cv::Mat buildLabelImage(const cv::Mat& src) {
+    if (src.type() == CV_32SC1) {
+        return src.clone();
+    }
+
+    if (src.channels() == 1) {
+        cv::Mat gray = toGray8U(src);
+
+        bool seen[256] = {false};
+        int uniqueNonZero = 0;
+        for (int y = 0; y < gray.rows; ++y) {
+            const uchar* row = gray.ptr<uchar>(y);
+            for (int x = 0; x < gray.cols; ++x) {
+                const uchar value = row[x];
+                if (value == 0 || seen[value]) continue;
+                seen[value] = true;
+                ++uniqueNonZero;
+            }
+        }
+
+        const bool looksLikeLabeled = (uniqueNonZero >= 2 && uniqueNonZero <= 64);
+        if (looksLikeLabeled) {
+            return buildLabelsFromGrayValues(gray);
+        }
+
+        return buildLabelsByConnectedComponents(gray);
+    }
+
+    cv::Mat bgr = ensureBgr(src);
+    std::set<int> uniqueColors;
+    for (int y = 0; y < bgr.rows; ++y) {
+        const cv::Vec3b* row = bgr.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < bgr.cols; ++x) {
+            const cv::Vec3b color = row[x];
+            if (color == cv::Vec3b(0, 0, 0)) continue;
+            const int key = (static_cast<int>(color[0]) << 16)
+                | (static_cast<int>(color[1]) << 8)
+                | static_cast<int>(color[2]);
+            uniqueColors.insert(key);
+            if (uniqueColors.size() > 128) break;
+        }
+        if (uniqueColors.size() > 128) break;
+    }
+
+    if (uniqueColors.size() >= 2 && uniqueColors.size() <= 128) {
+        return buildLabelsFromColorValues(bgr);
+    }
+
+    return buildLabelsByConnectedComponents(toGray8U(bgr));
+}
+
+/**
+ * @brief Extracts all positive unique labels from a label image.
+ * @param labels Label image (CV_32SC1).
+ * @return Sorted vector of labels > 0.
+ */
+static std::vector<int> collectLabels(const cv::Mat& labels) {
+    std::set<int> unique;
+    for (int y = 0; y < labels.rows; ++y) {
+        const int* row = labels.ptr<int>(y);
+        for (int x = 0; x < labels.cols; ++x) {
+            if (row[x] > 0) unique.insert(row[x]);
+        }
+    }
+    return {unique.begin(), unique.end()};
+}
+
+/**
+ * @brief Builds a binary mask for a single label value.
+ * @param labels Label image (CV_32SC1).
+ * @param label Target label value.
+ * @return Binary mask (CV_8UC1), 255 where label matches.
+ */
+static cv::Mat maskForLabel(const cv::Mat& labels, int label) {
+    cv::Mat mask;
+    cv::compare(labels, label, mask, cv::CMP_EQ);
+    return mask;
+}
+
+/**
+ * @brief Computes geometric measurements for one object mask.
+ * @param mask Binary object mask.
+ * @param label Label ID associated with the object.
+ * @return Populated object statistics.
+ */
+static ObjectStats computeObjectStats(const cv::Mat& mask, int label) {
+    ObjectStats stats;
+    stats.label = label;
+
+    cv::Moments moments = cv::moments(mask, true);
+    stats.area = moments.m00;
+    if (stats.area <= 0.0) return stats;
+
+    stats.centroid = cv::Point2d(moments.m10 / moments.m00, moments.m01 / moments.m00);
+
+    const double mu20 = moments.mu20 / moments.m00;
+    const double mu02 = moments.mu02 / moments.m00;
+    const double mu11 = moments.mu11 / moments.m00;
+
+    const double angleRad = 0.5 * std::atan2(2.0 * mu11, mu20 - mu02);
+    stats.orientationDeg = normalizeAngleDeg90(angleRad * 180.0 / CV_PI);
+
+    const double term = std::sqrt(std::max(0.0, 4.0 * mu11 * mu11 + (mu20 - mu02) * (mu20 - mu02)));
+    const double lambda1 = std::max(0.0, (mu20 + mu02 + term) * 0.5);
+    const double lambda2 = std::max(0.0, (mu20 + mu02 - term) * 0.5);
+
+    stats.majorAxisLength = 4.0 * std::sqrt(lambda1);
+    stats.minorAxisLength = 4.0 * std::sqrt(lambda2);
+    stats.aspectRatio = (stats.minorAxisLength > 1e-9)
+        ? (stats.majorAxisLength / stats.minorAxisLength)
+        : std::numeric_limits<double>::infinity();
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+    for (const auto& contour : contours) {
+        stats.perimeter += cv::arcLength(contour, true);
+    }
+    if (stats.perimeter > 1e-9) {
+        stats.thinnessRatio = (4.0 * CV_PI * stats.area) / (stats.perimeter * stats.perimeter);
+    }
+
+    return stats;
+}
+
+/**
+ * @brief Computes row-wise projection (foreground counts per row).
+ * @param mask Binary object mask.
+ * @return Projection vector indexed by row.
+ */
+static std::vector<int> computeRowProjection(const cv::Mat& mask) {
+    std::vector<int> projection(mask.rows, 0);
+    for (int y = 0; y < mask.rows; ++y) {
+        const uchar* row = mask.ptr<uchar>(y);
+        int count = 0;
+        for (int x = 0; x < mask.cols; ++x) {
+            if (row[x] != 0) ++count;
+        }
+        projection[y] = count;
+    }
+    return projection;
+}
+
+/**
+ * @brief Computes column-wise projection (foreground counts per column).
+ * @param mask Binary object mask.
+ * @return Projection vector indexed by column.
+ */
+static std::vector<int> computeColProjection(const cv::Mat& mask) {
+    std::vector<int> projection(mask.cols, 0);
+    for (int y = 0; y < mask.rows; ++y) {
+        const uchar* row = mask.ptr<uchar>(y);
+        for (int x = 0; x < mask.cols; ++x) {
+            if (row[x] != 0) ++projection[x];
+        }
+    }
+    return projection;
+}
+
+/**
+ * @brief Draws combined X/Y projections in one coordinate system with filled support.
+ * @param canvas Destination image where projections are rendered.
+ * @param xProjection Column projection (X-axis signal).
+ * @param yProjection Row projection (Y-axis signal).
+ */
+static void drawCombinedXYProjections(
+    cv::Mat& canvas,
+    const std::vector<int>& xProjection,
+    const std::vector<int>& yProjection,
+    int sourceImageHeight) {
+    if (canvas.empty() || xProjection.empty() || yProjection.empty()) return;
+
+    const int leftPad = std::max(40, canvas.cols / 15);
+    const int rightPad = std::max(20, canvas.cols / 20);
+    const int topPad = std::max(20, canvas.rows / 15);
+    const int bottomPad = std::max(35, canvas.rows / 10);
+
+    const int axisW = std::max(20, canvas.cols - leftPad - rightPad);
+    const int axisH = std::max(20, canvas.rows - topPad - bottomPad);
+
+    const int originX = leftPad;
+    const int originY = topPad + axisH;
+
+    cv::line(canvas, cv::Point(originX, originY), cv::Point(originX + axisW, originY), cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+    cv::line(canvas, cv::Point(originX, originY), cv::Point(originX, topPad), cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+
+    const int axisMax = std::max(1, sourceImageHeight);
+
+    for (int dx = 0; dx <= axisW; ++dx) {
+        const int idx = static_cast<int>((static_cast<long long>(dx) * static_cast<long long>(xProjection.size() - 1)) / std::max(1, axisW));
+        const int value = xProjection[idx];
+        const int clamped = std::clamp(value, 0, axisMax);
+        const int height = static_cast<int>((static_cast<double>(clamped) / static_cast<double>(axisMax)) * static_cast<double>(axisH));
+        cv::line(canvas,
+                 cv::Point(originX + dx, originY),
+                 cv::Point(originX + dx, originY - height),
+                 cv::Scalar(0, 150, 255), 1, cv::LINE_8);
+    }
+
+    for (int dy = 0; dy <= axisH; ++dy) {
+        const int idxForward = static_cast<int>((static_cast<long long>(dy) * static_cast<long long>(yProjection.size() - 1)) / std::max(1, axisH));
+        const int idx = static_cast<int>(yProjection.size() - 1) - idxForward;
+        const int value = yProjection[idx];
+        const int clamped = std::clamp(value, 0, axisMax);
+        const int width = static_cast<int>((static_cast<double>(clamped) / static_cast<double>(axisMax)) * static_cast<double>(axisW));
+        const int y = originY - dy;
+        cv::line(canvas,
+                 cv::Point(originX, y),
+                 cv::Point(originX + width, y),
+                 cv::Scalar(0, 255, 120), 1, cv::LINE_8);
+    }
+
+    cv::putText(canvas, "X", cv::Point(originX + axisW + 8, originY + 5), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 150, 255), 2, cv::LINE_AA);
+    cv::putText(canvas, "Y", cv::Point(originX - 15, topPad - 4), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 120), 2, cv::LINE_AA);
+    cv::putText(canvas, "Combined X/Y Projections", cv::Point(originX + 8, topPad - 6), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(220, 220, 220), 1, cv::LINE_AA);
+}
+
+/**
+ * @brief Creates a pseudo-color visualization from integer labels.
+ * @param labels Label image (CV_32SC1).
+ * @return BGR visualization image.
+ */
+static cv::Mat colorizeLabels(const cv::Mat& labels) {
+    cv::Mat colored(labels.rows, labels.cols, CV_8UC3, cv::Scalar(0, 0, 0));
+    for (int y = 0; y < labels.rows; ++y) {
+        const int* row = labels.ptr<int>(y);
+        cv::Vec3b* out = colored.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < labels.cols; ++x) {
+            const int label = row[x];
+            if (label <= 0) {
+                out[x] = cv::Vec3b(0, 0, 0);
+                continue;
+            }
+            const int b = (label * 67) % 256;
+            const int g = (label * 131) % 256;
+            const int r = (label * 197) % 256;
+            out[x] = cv::Vec3b(static_cast<uchar>(b), static_cast<uchar>(g), static_cast<uchar>(r));
+        }
+    }
+    return colored;
+}
+
+/**
+ * @brief Converts a click point in main window coordinates to source-image coordinates.
+ * @param windowPoint Click position in the rendered grid canvas.
+ * @param sourcePoint Output source-image position.
+ * @return True if mapping succeeded (point inside an image panel), otherwise false.
+ */
+static bool mapMainWindowPointToSource(const cv::Point& windowPoint, cv::Point& sourcePoint) {
+    if (g_renderContext.srcW <= 0 || g_renderContext.srcH <= 0) return false;
+
+    if (g_renderContext.cellW <= 0 || g_renderContext.totalCellH <= 0) {
+        return false;
+    }
+
+    if (windowPoint.x < 0 || windowPoint.y < 0) return false;
+
+    const int localX = windowPoint.x % g_renderContext.cellW;
+    const int localY = windowPoint.y % g_renderContext.totalCellH;
+
+    if (localY < g_renderContext.labelHeight) return false;
+    if (localY >= g_renderContext.labelHeight + g_renderContext.cellH) return false;
+
+    const int imageY = localY - g_renderContext.labelHeight;
+
+    const double tx = static_cast<double>(localX) / static_cast<double>(std::max(1, g_renderContext.cellW - 1));
+    const double ty = static_cast<double>(imageY) / static_cast<double>(std::max(1, g_renderContext.cellH - 1));
+
+    sourcePoint.x = std::clamp(static_cast<int>(std::round(tx * static_cast<double>(g_renderContext.srcW - 1))), 0, g_renderContext.srcW - 1);
+    sourcePoint.y = std::clamp(static_cast<int>(std::round(ty * static_cast<double>(g_renderContext.srcH - 1))), 0, g_renderContext.srcH - 1);
+    return true;
+}
+
+/**
+ * @brief Mouse callback that updates object-selection state on left click.
+ * @param event OpenCV mouse event.
+ * @param x X coordinate in window space.
+ * @param y Y coordinate in window space.
+ * @param flags Unused event flags.
+ * @param userdata Unused user data pointer.
+ */
+static void mainWindowMouseCallback(int event, int x, int y, int /*flags*/, void* /*userdata*/) {
+    if (event != cv::EVENT_LBUTTONDOWN) return;
+
+    cv::Point sourcePoint;
+    if (!mapMainWindowPointToSource(cv::Point(x, y), sourcePoint)) {
+        return;
+    }
+
+    g_selectionState.imagePoint = sourcePoint;
+    g_selectionState.hasClick = true;
+    g_selectionState.dirty = true;
+    g_needsUpdate = true;
+}
+
+/**
+ * @brief Converts source to grayscale and applies binary thresholding.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Bi-Level".
+ * @param controls Controls manager; reads "Threshold".
+ */
 
 void bi_level_color_map(const cv::Mat &src, OutputImages &outputs, ControlsManager &controls) {
     cv::Mat gray;
@@ -48,6 +536,11 @@ void bi_level_color_map(const cv::Mat &src, OutputImages &outputs, ControlsManag
     outputs.push_back({"Bi-Level", dst});
 }
 
+/**
+ * @brief Produces grayscale negative image.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Negative".
+ */
 void negative(const cv::Mat &src, OutputImages &outputs) {
     cv::Mat gray;
     if (src.channels() == 1) gray = src;
@@ -61,6 +554,12 @@ void negative(const cv::Mat &src, OutputImages &outputs) {
     outputs.push_back({"Negative", dst});
 }
 
+/**
+ * @brief Adds user-selected intensity offset to grayscale image.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Adjusted".
+ * @param controls Controls manager; reads "Additive Factor".
+ */
 void additive_factor(const cv::Mat &src, OutputImages &outputs, ControlsManager &controls) {
     cv::Mat gray;
     if (src.channels() == 1) gray = src;
@@ -80,6 +579,12 @@ void additive_factor(const cv::Mat &src, OutputImages &outputs, ControlsManager 
     outputs.push_back({"Adjusted", dst});
 }
 
+/**
+ * @brief Multiplies grayscale image by a scalar factor using OpenCV saturating arithmetic.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Multiplied".
+ * @param controls Controls manager; reads "Multiplicative".
+ */
 void multiplicative(const cv::Mat &src, OutputImages &outputs, ControlsManager &controls) {
     cv::Mat gray;
     if (src.channels() == 1) gray = src;
@@ -93,6 +598,11 @@ void multiplicative(const cv::Mat &src, OutputImages &outputs, ControlsManager &
     outputs.push_back({"Multiplied", dst});
 }
 
+/**
+ * @brief Generates a static colored 2x2 quadrant placeholder image.
+ * @param src Unused source image parameter.
+ * @param outputs Output image vector; appends "Placeholder".
+ */
 void view_placeholder(const cv::Mat& /*src*/, OutputImages &outputs) {
     cv::Mat dst(256, 256, CV_8UC3);
 
@@ -105,6 +615,12 @@ void view_placeholder(const cv::Mat& /*src*/, OutputImages &outputs) {
     outputs.push_back({"Placeholder", dst});
 }
 
+/**
+ * @brief Splits source into B, G, R channels and outputs each in colored or grayscale mode.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends Blue, Green, Red channel results.
+ * @param controls Controls manager; reads radio group "Channel Mode".
+ */
 void rgb_channels(const cv::Mat &src, OutputImages &outputs, ControlsManager &controls) {
     cv::Mat bgr;
     if (src.channels() == 1) {
@@ -145,12 +661,25 @@ void rgb_channels(const cv::Mat &src, OutputImages &outputs, ControlsManager &co
 }
 
 // forward declarations
-static cv::Mat ensureBgr(const cv::Mat& image);
+/**
+ * @brief Effect declaration for selected-object geometric analysis.
+ */
+void selected_object_features(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls);
+/**
+ * @brief Effect declaration for object filtering by area and orientation.
+ */
+void filter_objects_by_area_orientation(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls);
 
 // ---------------------------------------------------------------------------
 // Histogram / PDF utilities used by several effects
 // ---------------------------------------------------------------------------
 
+/**
+ * @brief Computes grayscale histogram with configurable number of bins.
+ * @param gray Input grayscale image (CV_8UC1).
+ * @param bins Number of bins used for accumulation.
+ * @return Histogram count vector.
+ */
 static std::vector<int> computeHistogram(const cv::Mat& gray, int bins = 256) {
     std::vector<int> hist(bins, 0);
     for (int i = 0; i < gray.rows; ++i) {
@@ -164,6 +693,12 @@ static std::vector<int> computeHistogram(const cv::Mat& gray, int bins = 256) {
     return hist;
 }
 
+/**
+ * @brief Converts histogram counts to normalized probabilities.
+ * @param hist Histogram counts.
+ * @param total Normalization denominator (typically number of pixels).
+ * @return Probability vector with same length as histogram.
+ */
 static std::vector<float> computePDF(const std::vector<int>& hist, int total) {
     std::vector<float> pdf(hist.size());
     if (total <= 0) return pdf;
@@ -173,6 +708,13 @@ static std::vector<float> computePDF(const std::vector<int>& hist, int total) {
     return pdf;
 }
 
+/**
+ * @brief Draws integer histogram as a bar image.
+ * @param hist Histogram counts.
+ * @param width Output image width.
+ * @param height Output image height.
+ * @return Histogram image (CV_8UC1).
+ */
 static cv::Mat drawHistogramInt(const std::vector<int>& hist, int width = 256, int height = 200) {
     int bins = static_cast<int>(hist.size());
     cv::Mat img(height, width, CV_8UC1, cv::Scalar(255));
@@ -191,6 +733,13 @@ static cv::Mat drawHistogramInt(const std::vector<int>& hist, int width = 256, i
     return img;
 }
 
+/**
+ * @brief Draws floating-point histogram/PDF as a bar image.
+ * @param pdf Histogram/PDF values.
+ * @param width Output image width.
+ * @param height Output image height.
+ * @return Plot image (CV_8UC1).
+ */
 static cv::Mat drawHistogramFloat(const std::vector<float>& pdf, int width = 256, int height = 200) {
     int bins = static_cast<int>(pdf.size());
     cv::Mat img(height, width, CV_8UC1, cv::Scalar(255));
@@ -215,6 +764,12 @@ static cv::Mat drawHistogramFloat(const std::vector<float>& pdf, int width = 256
 // and HSV hue quantization
 // ---------------------------------------------------------------------------
 
+/**
+ * @brief Displays 256-bin grayscale histogram and PDF.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Histogram" and "PDF".
+ * @param controls Unused controls parameter.
+ */
 void histogram_and_pdf(const cv::Mat& src, OutputImages& outputs, ControlsManager& /*controls*/) {
     cv::Mat gray;
     if (src.channels() == 1) gray = src;
@@ -229,6 +784,12 @@ void histogram_and_pdf(const cv::Mat& src, OutputImages& outputs, ControlsManage
     outputs.push_back({"PDF", pdfImg});
 }
 
+/**
+ * @brief Displays histogram using user-selected number of bins m.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Histogram (m bins)".
+ * @param controls Controls manager; reads "Bins (m)".
+ */
 void histogram_m_bins(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls) {
     int m = controls.getEffective("Bins (m)");
     m = std::clamp(m, 2, 256);
@@ -242,6 +803,12 @@ void histogram_m_bins(const cv::Mat& src, OutputImages& outputs, ControlsManager
     outputs.push_back({"Histogram (m bins)", histImg});
 }
 
+/**
+ * @brief Reduces grayscale to WL quantization levels and displays resulting histogram.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Reduced" and "Histogram".
+ * @param controls Controls manager; reads "Levels (WL)".
+ */
 void gray_level_reduction(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls) {
     int WL = controls.getEffective("Levels (WL)");
     WL = std::clamp(WL, 2, 128);
@@ -266,6 +833,12 @@ void gray_level_reduction(const cv::Mat& src, OutputImages& outputs, ControlsMan
     outputs.push_back({"Histogram", histImg});
 }
 
+/**
+ * @brief Applies Floyd-Steinberg error-diffusion quantization.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "Floyd-Steinberg" and "Histogram".
+ * @param controls Controls manager; reads "Levels (WL)".
+ */
 void floyd_steinberg(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls) {
     int WL = controls.getEffective("Levels (WL)");
     WL = std::clamp(WL, 2, 128);
@@ -305,6 +878,12 @@ void floyd_steinberg(const cv::Mat& src, OutputImages& outputs, ControlsManager&
     outputs.push_back({"Histogram", histImg});
 }
 
+/**
+ * @brief Quantizes hue channel in HSV; optional mode forces S and V to maximum.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends "HSV Quantized".
+ * @param controls Controls manager; reads "Hue Levels" and "S/V Mode".
+ */
 void hsv_hue_quantization(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls) {
     int levels = controls.getEffective("Hue Levels");
     levels = std::clamp(levels, 2, 128);
@@ -328,7 +907,155 @@ void hsv_hue_quantization(const cv::Mat& src, OutputImages& outputs, ControlsMan
     outputs.push_back({"HSV Quantized", dst});
 }
 
-// Helper to reload image
+/**
+ * @brief Performs click-based labeled-object analysis and visualization.
+ *
+ * Computes and displays: area, center of mass, elongation axis, perimeter,
+ * thinness ratio, aspect ratio, contour points, and projections.
+ *
+ * @param src Input source image.
+ * @param outputs Output image vector; appends label visualization, annotated object view, and projection view.
+ * @param controls Unused controls parameter.
+ */
+void selected_object_features(const cv::Mat& src, OutputImages& outputs, ControlsManager& /*controls*/) {
+    cv::Mat labels = buildLabelImage(src);
+    cv::Mat labelViz = colorizeLabels(labels);
+    outputs.push_back({"Labels", labelViz});
+
+    cv::Mat annotated = ensureBgr(src);
+    cv::Mat projectionsView(src.rows, src.cols, CV_8UC3, cv::Scalar(0, 0, 0));
+
+    int selectedLabel = -1;
+    if (g_selectionState.hasClick) {
+        const cv::Point p = g_selectionState.imagePoint;
+        if (p.x >= 0 && p.y >= 0 && p.x < labels.cols && p.y < labels.rows) {
+            selectedLabel = labels.at<int>(p.y, p.x);
+        }
+    }
+
+    if (selectedLabel <= 0) {
+        cv::putText(annotated, "Click on a foreground object in Source panel",
+                    cv::Point(20, 30), cv::FONT_HERSHEY_SIMPLEX, 0.7,
+                    cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+        cv::putText(annotated, "Background clicks are ignored",
+                    cv::Point(20, 60), cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                    cv::Scalar(0, 180, 255), 2, cv::LINE_AA);
+
+        cv::putText(projectionsView, "No object selected",
+                    cv::Point(20, 35), cv::FONT_HERSHEY_SIMPLEX, 0.8,
+                    cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+
+        if (g_selectionState.dirty) {
+            std::cout << "[Selected Object] No foreground object selected." << std::endl;
+            g_selectionState.dirty = false;
+        }
+
+        outputs.push_back({"Selected Object", annotated});
+        outputs.push_back({"Projections", projectionsView});
+        return;
+    }
+
+    cv::Mat selectedMask = maskForLabel(labels, selectedLabel);
+    ObjectStats stats = computeObjectStats(selectedMask, selectedLabel);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(selectedMask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+    for (const auto& contour : contours) {
+        for (const auto& point : contour) {
+            cv::circle(annotated, point, 0, cv::Scalar(0, 0, 255), 1, cv::LINE_8);
+        }
+    }
+
+    cv::Point center(static_cast<int>(std::lround(stats.centroid.x)),
+                     static_cast<int>(std::lround(stats.centroid.y)));
+    cv::drawMarker(annotated, center, cv::Scalar(0, 255, 0), cv::MARKER_CROSS, 16, 2, cv::LINE_AA);
+
+    const double angleRad = stats.orientationDeg * CV_PI / 180.0;
+    const cv::Point2d direction(std::cos(angleRad), std::sin(angleRad));
+    const double halfLen = std::max(20.0, stats.majorAxisLength * 0.75);
+    cv::Point p1(static_cast<int>(std::lround(stats.centroid.x - direction.x * halfLen)),
+                 static_cast<int>(std::lround(stats.centroid.y - direction.y * halfLen)));
+    cv::Point p2(static_cast<int>(std::lround(stats.centroid.x + direction.x * halfLen)),
+                 static_cast<int>(std::lround(stats.centroid.y + direction.y * halfLen)));
+    cv::line(annotated, p1, p2, cv::Scalar(255, 0, 0), 2, cv::LINE_AA);
+
+    cv::putText(annotated, "Label: " + std::to_string(selectedLabel),
+                cv::Point(20, 25), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                cv::Scalar(0, 0, 0), 2, cv::LINE_AA);
+
+    const auto rowProjection = computeRowProjection(selectedMask);
+    const auto colProjection = computeColProjection(selectedMask);
+    drawCombinedXYProjections(projectionsView, colProjection, rowProjection, src.rows);
+
+    if (g_selectionState.dirty || g_selectionState.label != selectedLabel) {
+        std::cout << "[Selected Object] Label=" << selectedLabel
+                  << " Area=" << stats.area
+                  << " Centroid=(" << stats.centroid.x << ", " << stats.centroid.y << ")"
+                  << " OrientationDeg=" << stats.orientationDeg
+                  << " Perimeter=" << stats.perimeter
+                  << " ThinnessRatio=" << stats.thinnessRatio
+                  << " AspectRatio=" << stats.aspectRatio
+                  << std::endl;
+        g_selectionState.dirty = false;
+    }
+    g_selectionState.label = selectedLabel;
+
+    outputs.push_back({"Selected Object", annotated});
+    outputs.push_back({"Projections", projectionsView});
+}
+
+/**
+ * @brief Keeps only objects satisfying area and orientation constraints.
+ * @param src Input source image.
+ * @param outputs Output image vector; appends filtered object view and filtered labels view.
+ * @param controls Controls manager; reads TH_area, phi_LOW, and phi_HIGH.
+ */
+void filter_objects_by_area_orientation(const cv::Mat& src, OutputImages& outputs, ControlsManager& controls) {
+    const int thArea = controls.getEffective("TH_area");
+    const int phiLowRaw = controls.getEffective("phi_LOW");
+    const int phiHighRaw = controls.getEffective("phi_HIGH");
+    const double phiLow = normalizeAngleDeg90(static_cast<double>(phiLowRaw));
+    const double phiHigh = normalizeAngleDeg90(static_cast<double>(phiHighRaw));
+
+    cv::Mat labels = buildLabelImage(src);
+    cv::Mat keepMask(labels.rows, labels.cols, CV_8UC1, cv::Scalar(0));
+    cv::Mat keptLabels(labels.rows, labels.cols, CV_32SC1, cv::Scalar(0));
+
+    const auto labelIds = collectLabels(labels);
+    for (int labelId : labelIds) {
+        cv::Mat objectMask = maskForLabel(labels, labelId);
+        ObjectStats stats = computeObjectStats(objectMask, labelId);
+
+        const bool areaOk = stats.area < static_cast<double>(thArea);
+        bool orientationOk = false;
+        if (phiLow <= phiHigh) {
+            orientationOk = (stats.orientationDeg >= phiLow && stats.orientationDeg <= phiHigh);
+        } else {
+            orientationOk = (stats.orientationDeg >= phiLow || stats.orientationDeg <= phiHigh);
+        }
+
+        if (areaOk && orientationOk) {
+            keepMask.setTo(255, objectMask);
+            keptLabels.setTo(labelId, objectMask);
+        }
+    }
+
+    cv::Mat filteredObjects;
+    cv::Mat srcBgr = ensureBgr(src);
+    filteredObjects = cv::Mat::zeros(srcBgr.size(), CV_8UC3);
+    srcBgr.copyTo(filteredObjects, keepMask);
+
+    cv::Mat filteredLabelViz = colorizeLabels(keptLabels);
+    outputs.push_back({"Filtered Objects", filteredObjects});
+    outputs.push_back({"Filtered Labels", filteredLabelViz});
+}
+
+/**
+ * @brief Loads image from path and resets selection/update state.
+ * @param path Path to image file.
+ * @param img Destination matrix for loaded image.
+ * @return True if load succeeds, false otherwise.
+ */
 bool loadImage(const std::string& path, cv::Mat& img) {
     cv::Mat newImg = FileUtils::readImage(path, cv::IMREAD_COLOR);
     if (newImg.empty()) {
@@ -336,11 +1063,17 @@ bool loadImage(const std::string& path, cv::Mat& img) {
         return false;
     }
     img = newImg;
+    g_selectionState = SelectionState{};
     g_needsUpdate = true;
     DEBUG("Image loaded: {} ({}x{})", path, img.cols, img.rows);
     return true;
 }
 
+/**
+ * @brief Returns a BGR image for rendering routines.
+ * @param image Input grayscale/BGR image.
+ * @return BGR clone/converted image.
+ */
 static cv::Mat ensureBgr(const cv::Mat& image) {
     if (image.channels() == 3) {
         return image.clone();
@@ -351,8 +1084,11 @@ static cv::Mat ensureBgr(const cv::Mat& image) {
     return converted;
 }
 
-// Render the source image and all named outputs in an auto-sized grid.
-// Each cell gets a label bar drawn above the image.
+/**
+ * @brief Renders source and all output images into a labeled grid.
+ * @param src Source image.
+ * @param outputs Named output images.
+ */
 static void renderGrid(const cv::Mat& src, const OutputImages& outputs) {
     if (src.empty()) return;
 
@@ -378,6 +1114,17 @@ static void renderGrid(const cv::Mat& src, const OutputImages& outputs) {
 
     const int totalCellH = cellH + LABEL_H;
     cv::Mat canvas(gridRows * totalCellH, gridCols * cellW, CV_8UC3, cv::Scalar(40, 40, 40));
+
+    g_renderContext.sourcePanelX = 0;
+    g_renderContext.sourcePanelY = 0;
+    g_renderContext.sourcePanelW = cellW;
+    g_renderContext.sourcePanelH = cellH;
+    g_renderContext.cellW = cellW;
+    g_renderContext.cellH = cellH;
+    g_renderContext.totalCellH = totalCellH;
+    g_renderContext.labelHeight = LABEL_H;
+    g_renderContext.srcW = src.cols;
+    g_renderContext.srcH = src.rows;
 
     // Helper: place one panel at grid position
     auto placePanel = [&](int idx, const std::string& label, const cv::Mat& image) {
@@ -416,7 +1163,10 @@ static void renderGrid(const cv::Mat& src, const OutputImages& outputs) {
     cv::imshow(MAIN_WINDOW_NAME, canvas);
 }
 
-// Save all output images with their names embedded in the filename.
+/**
+ * @brief Saves all output images to the export directory with timestamped names.
+ * @param outputs Named output images to save.
+ */
 static void saveAllOutputs(const OutputImages& outputs) {
     if (outputs.empty()) {
         WARN("No outputs to save.");
@@ -439,6 +1189,10 @@ static void saveAllOutputs(const OutputImages& outputs) {
     }
 }
 
+/**
+ * @brief Detects whether OpenCV was built with Qt GUI support.
+ * @return True if Qt backend is available.
+ */
 static bool hasQtBackend() {
     const std::string info = cv::getBuildInformation();
     const bool hasGuiSection = info.find("GUI:") != std::string::npos;
@@ -446,6 +1200,10 @@ static bool hasQtBackend() {
     return hasGuiSection && hasQt;
 }
 
+/**
+ * @brief Program entry point; initializes app, runs UI loop, and handles cleanup.
+ * @return 0 on clean exit, -1 on initialization/load errors.
+ */
 int main() {
     Logger::init();
 
@@ -457,9 +1215,9 @@ int main() {
 
     cv::namedWindow(MAIN_WINDOW_NAME, cv::WINDOW_NORMAL | cv::WINDOW_GUI_EXPANDED);
 
-    DEBUG("Opening file {}", IMAGE("PI-L3/cameraman.bmp"));
+    DEBUG("Opening file {}", IMAGE("PI-L4/trasaturi_geom.bmp"));
     cv::Mat img;
-    if (!loadImage(IMAGE("PI-L3/cameraman.bmp"), img)) {
+    if (!loadImage(IMAGE("PI-L4/trasaturi_geom.bmp"), img)) {
         Logger::destroy();
         return -1;
     }
@@ -539,7 +1297,21 @@ int main() {
               EffectFn3(hsv_hue_quantization),
                         { {"Hue Levels", 6, 128, 6, true, 2} },
                         "Reduce hue levels in HSV space",
-                        { {"S/V Mode", {"Keep Original", "Set to Max"}, 0} } },
+                                                { {"S/V Mode", {"Keep Original", "Set to Max"}, 0} } },
+
+                        { "Selected Object Features",
+                            EffectFn3(selected_object_features),
+                                                {} /* no trackbars */,
+                                                "Click-select object and compute geometric features" },
+
+                        { "Filter Area+Orientation",
+                            EffectFn3(filter_objects_by_area_orientation),
+                                                {
+                                                        {"TH_area", 1000, 200000, 1000, true, 1},
+                                                        {"phi_LOW", 0, 180, 0, true, -90},
+                                                        {"phi_HIGH", 180, 180, 180, true, -90}
+                                                },
+                                                "Keep objects with area < TH_area and phi in [phi_LOW, phi_HIGH]" },
         },
         controls
     );
@@ -558,11 +1330,13 @@ int main() {
         if (currentEffectName != displayedEffectName) {
             updateMainWindowTitle(currentEffectName);
             displayedEffectName = currentEffectName;
+            g_selectionState.dirty = true;
         }
 
         // Execute the current processing function.
         lastOutputs = slider.exec(img);
         renderGrid(img, lastOutputs);
+        cv::setMouseCallback(MAIN_WINDOW_NAME, mainWindowMouseCallback, nullptr);
 
         // Wait for key (non-blocking with 30ms timeout)
         keyCode = WaitKey(30);

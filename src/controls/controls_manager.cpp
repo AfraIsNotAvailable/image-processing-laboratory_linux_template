@@ -27,7 +27,7 @@ void ControlsManager::activate(const std::vector<TrackbarSpec>& specs,
     radioSelections_.clear();
     radioSelections_.resize(activeRadioSpecs_.size());
 
-    cv::namedWindow(windowName_, cv::WINDOW_AUTOSIZE | cv::WINDOW_GUI_EXPANDED);
+    cv::namedWindow(windowName_, cv::WINDOW_NORMAL | cv::WINDOW_GUI_EXPANDED);
     windowExists_ = true;
 
     rebuildingControls_ = true;

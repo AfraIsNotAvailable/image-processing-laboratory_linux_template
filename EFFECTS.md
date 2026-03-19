@@ -187,3 +187,30 @@ The repository now includes several lab‑level effects which may serve as templ
 * **HSV Hue Quantization** – reduces the number of discrete hue values in the HSV colour space. A radio button lets you either keep the original saturation/value or force them to maximum, aiding visualization.
 
 The implementation of these effects illustrates use of helper functions (`computeHistogram`, `drawHistogramInt`, etc.) placed in `main.cpp`.
+
+## L4 / Geometric-Feature Effects
+
+The repository also includes object-level geometric analysis effects for labeled/binary images:
+
+* **Selected Object Features** – click an object in the **Source** panel to select it. The effect auto-detects labeled images (`CV_32S` / `CV_16U`) or computes connected components from binary/grayscale input. It prints to standard output:
+    * area
+    * center of mass
+    * elongation axis orientation (principal axis from central moments)
+    * perimeter
+    * thinness ratio ($4\pi A / P^2$)
+    * aspect ratio (major/minor axis estimate)
+
+    It also displays:
+    * contour points + centroid + elongation axis on a source clone
+    * object projections (X, Y, major-axis, minor-axis) on a separate source clone
+
+* **Filter Area+Orientation** – keeps only objects that satisfy both conditions:
+    * `area < TH_area`
+    * `phi_LOW < phi < phi_HIGH` (degrees in `[-90, 90]`)
+
+    Controls:
+    * `TH_area`
+    * `phi_LOW`
+    * `phi_HIGH`
+
+    Output includes both the filtered objects and a colorized filtered-label view.
