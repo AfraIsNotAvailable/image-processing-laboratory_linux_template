@@ -76,7 +76,7 @@ int ControlsManager::get(const std::string& name) const {
     const auto* spec = findSpec(name);
     if (!spec) return 0;
 
-    int valueRange = spec->maxValue - spec->minValue
+    int valueRange = spec->maxValue - spec->minValue;
 
     const int pos = std::clamp(cv::getTrackbarPos(name, windowName_), 0, std::max(0, valueRange));
     return spec->minValue + pos;
